@@ -1030,8 +1030,8 @@ def test_remap_kda_checkpoint_keys_routes_only_kda_layers() -> None:
         "q_proj.weight": ("in_proj_qkvgfab.weight", 0),
         "k_proj.weight": ("in_proj_qkvgfab.weight", 1),
         "v_proj.weight": ("in_proj_qkvgfab.weight", 2),
-        "b_proj.weight": ("in_proj_qkvgfab.weight", 3),
-        "f_a_proj.weight": ("in_proj_qkvgfab.weight", 4),
+        "f_a_proj.weight": ("in_proj_qkvgfab.weight", 3),
+        "b_proj.weight": ("in_proj_qkvgfab.weight", 4),
         "q_conv1d.weight": ("conv1d.weight", 0),
         "k_conv1d.weight": ("conv1d.weight", 1),
         "v_conv1d.weight": ("conv1d.weight", 2),
@@ -1175,8 +1175,8 @@ def test_apertus2_kda_architecture_registration() -> None:
         "q_proj",
         "k_proj",
         "v_proj",
-        "b_proj",
         "f_a_proj",
+        "b_proj",
     ]
     assert packed["conv1d"] == ["q_conv1d", "k_conv1d", "v_conv1d"]
     assert "in_proj_qkvgfab" not in apertus2.Apertus2ForCausalLM.packed_modules_mapping
@@ -1202,8 +1202,11 @@ def test_apertus2_kda_attention_layer_matches_frozen_contract(
 
     layer = apertus2.Apertus2KDAAttention(hf_config, vllm_config, prefix=prefix)
 
-    # Geometry: q/k/v [H*D], beta [H], f_a [D] (replicated), packed fp32 conv.
-    assert layer.in_proj_qkvgfab.output_sizes == [16, 16, 16, 2, 8]
+    # Geometry: q/k/v [H*D], f_a [D] (replicated), beta [H], then zero rows that pad
+    # the row to a multiple of 16 for Hopper GEMMs (58 -> 64); packed fp32 conv.
+    assert layer.in_proj_qkvgfab.output_sizes == [16, 16, 16, 8, 2, 6]
+    assert layer.in_proj_padding == 6
+    assert not layer.in_proj_qkvgfab.weight.data[58:].any()
     assert tuple(layer.conv1d.weight.shape) == (48, 1, 4)
     assert layer.conv1d.weight.dtype == torch.float32
     assert layer.use_full_rank_gate is False
@@ -1246,22 +1249,23 @@ def test_apertus2_kda_attention_layer_matches_frozen_contract(
 
     # in_proj: the merged linear's own load_weights forwards the tensor's
     # shard id positionally, which is what the f_a replication trick keys on.
-    beta_w = torch.randn(2, 32)
-    beta_w.shard_id = 3
     f_a_w = torch.randn(8, 32)
-    f_a_w.shard_id = 4
+    f_a_w.shard_id = 3
+    beta_w = torch.randn(2, 32)
+    beta_w.shard_id = 4
     loaded = list(
         layer.in_proj_qkvgfab.load_weights([("weight", beta_w), ("weight", f_a_w)])
     )
     assert loaded == ["weight", "weight"]
-    assert torch.equal(layer.in_proj_qkvgfab.weight.data[48:50], beta_w)
-    assert torch.equal(layer.in_proj_qkvgfab.weight.data[50:58], f_a_w)
+    assert torch.equal(layer.in_proj_qkvgfab.weight.data[48:56], f_a_w)
+    assert torch.equal(layer.in_proj_qkvgfab.weight.data[56:58], beta_w)
+    assert not layer.in_proj_qkvgfab.weight.data[58:].any()
 
     # AutoWeightsLoader invokes the parameter loader without a positional shard id.
     # Preserve the id attached by remap_kda_checkpoint_keys in that path too.
     layer.in_proj_qkvgfab.weight.data.zero_()
     layer.in_proj_qkvgfab.weight.weight_loader(layer.in_proj_qkvgfab.weight, beta_w)
-    assert torch.equal(layer.in_proj_qkvgfab.weight.data[48:50], beta_w)
+    assert torch.equal(layer.in_proj_qkvgfab.weight.data[56:58], beta_w)
 
     if gate_bias:
         bias = layer.g_b_proj.bias
