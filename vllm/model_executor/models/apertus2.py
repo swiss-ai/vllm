@@ -590,6 +590,7 @@ class Apertus2KDAAttention(KimiGatedDeltaNetAttention):
         local_row = (
             3 * self.local_projection_size + self.head_dim + self.local_num_heads
         )
+        # Smallest padding with (local_row + in_proj_padding) % 16 == 0.
         self.in_proj_padding = -local_row % 16
         self.in_proj_qkvgfab = _KimiGDNMergedColumnParallelLinear(
             self.hidden_size,
