@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 
 INNER_PREFIX, INNER_SUFFIX = "<|inner_prefix|>", "<|inner_suffix|>"
-TOOLS_PREFIX = "<|tools_prefix|>"
+TOOLS_PREFIX, TOOLS_SUFFIX = "<|tools_prefix|>", "<|tools_suffix|>"
 TURN_MARKERS = (
     "<|assistant_start|>",
     "<|assistant_end|>",
@@ -37,6 +37,17 @@ def _after_tool(request: "ChatCompletionRequest | ResponsesRequest") -> bool:
     return role == "tool"
 
 
+def _forced_call_json(content: str | None) -> str | None:
+    """Return the JSON of a forced tool call, without the call markers.
+
+    Text before `<|tools_prefix|>` is dropped. Content without the marker is
+    returned stripped.
+    """
+    before, marker, after = (content or "").partition(TOOLS_PREFIX)
+    text = (after if marker else before).strip()
+    return text.removesuffix(TOOLS_SUFFIX).strip() or None
+
+
 class ApertusReasoningParser(BaseThinkingReasoningParser):
     """Parse Apertus deliberation delimited by `<|inner_prefix|>`/`<|inner_suffix|>`."""
 
@@ -45,6 +56,11 @@ class ApertusReasoningParser(BaseThinkingReasoningParser):
         self.tools_prefix_id = self.vocab.get(TOOLS_PREFIX)
         self.turn_ids = {self.vocab[t] for t in TURN_MARKERS if t in self.vocab}
         self.open_from_prompt = False
+        # None when the caller does not pass the effective template kwargs.
+        chat_template_kwargs = kwargs.get("chat_template_kwargs")
+        self.thinking_off = chat_template_kwargs is not None and not (
+            chat_template_kwargs.get("enable_thinking")
+        )
 
     @property
     def start_token(self) -> str:
@@ -67,8 +83,15 @@ class ApertusReasoningParser(BaseThinkingReasoningParser):
         return "turn"
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        # A new assistant turn can emit its own reasoning start.
-        return self._get_last_marker(input_ids) == "closed"
+        """Whether reasoning has ended at the end of `input_ids`.
+
+        After a turn boundary the reply can still open its own reasoning, so
+        reasoning has not ended, unless the request has thinking off. Then
+        structured output (a forced tool call, `response_format`) applies from
+        the first token.
+        """
+        marker = self._get_last_marker(input_ids)
+        return marker == "closed" or (self.thinking_off and marker == "turn")
 
     def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
         self.open_from_prompt = self._get_last_marker(prompt_token_ids) == "open"
@@ -77,6 +100,16 @@ class ApertusReasoningParser(BaseThinkingReasoningParser):
         self.set_prompt_token_ids(prompt_token_ids)
 
     def extract_reasoning(
+        self, model_output: str, request: "ChatCompletionRequest | ResponsesRequest"
+    ) -> tuple[str | None, str | None]:
+        reasoning, content = self._split_reasoning(model_output, request)
+        if getattr(request, "tool_choice", None) not in (None, "auto", "none"):
+            # The model writes `<|tools_prefix|>` before the constrained JSON,
+            # and vLLM parses the content of a forced call as JSON.
+            content = _forced_call_json(content)
+        return reasoning, content
+
+    def _split_reasoning(
         self, model_output: str, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> tuple[str | None, str | None]:
         before_start, start, after_start = model_output.partition(self.start_token)
