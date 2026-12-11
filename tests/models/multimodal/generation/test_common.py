@@ -13,6 +13,7 @@ from transformers import (
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
     AutoModelForTextToWaveform,
     AutoProcessor,
 )
@@ -222,6 +223,19 @@ VLM_TEST_SETTINGS = {
             pytest.mark.cpu_model,
         ],
     ),
+    "apertus_1p5": VLMTestInfo(
+        models=["swiss-ai/Apertus-v1.5-8B"],
+        # The shared audio test resamples inputs to 16 kHz, but Apertus
+        # requires 24 kHz audio inputs, so it cannot cover Apertus audio.
+        test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
+        prompt_formatter=lambda prompt: (
+            f"<|user_start|>{prompt}<|user_end|><|assistant_start|>"
+        ),
+        img_idx_to_prompt=lambda idx: "<|image|>",
+        max_model_len=16384,
+        max_num_seqs=2,
+        auto_cls=AutoModelForMultimodalLM,
+    ),
     #### Transformers fallback to test
     ## To reduce test burden, we only test batching arbitrary image size
     # Dynamic image length and number of patches
@@ -388,7 +402,7 @@ VLM_TEST_SETTINGS = {
         # TP=2 regression test for the vision tower QKV split in dots_ocr.
         # The HF reference side cannot run: dots.ocr's remote code targets
         # transformers 4.51 and breaks in generate() under the pinned vLLM
-        # environment (transformers >= 5.16.1).
+        # environment (Transformers v5).
         tensor_parallel_size=2,
         marks=[
             pytest.mark.skip(
@@ -832,7 +846,7 @@ VLM_TEST_SETTINGS = {
         marks=[large_gpu_mark(min_gb=48)],
     ),
     "ovis1_6-gemma2": VLMTestInfo(
-        models=["AIDC-AI/Ovis1.6-Gemma2-9B"],
+        models=["ATH-MaaS/Ovis1.6-Gemma2-9B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<bos><start_of_turn>user\n{img_prompt}<end_of_turn>\n<start_of_turn>model\n"
@@ -847,7 +861,7 @@ VLM_TEST_SETTINGS = {
         marks=[large_gpu_mark(min_gb=32)],
     ),
     "ovis2": VLMTestInfo(
-        models=["AIDC-AI/Ovis2-1B"],
+        models=["ATH-MaaS/Ovis2-1B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE),
         prompt_formatter=lambda img_prompt: (
             f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{img_prompt}<|im_end|>\n<|im_start|>assistant\n"  # noqa: E501
@@ -861,7 +875,7 @@ VLM_TEST_SETTINGS = {
         patch_hf_runner=model_utils.ovis_patch_hf_runner,
     ),
     "ovis2_5": VLMTestInfo(
-        models=["AIDC-AI/Ovis2.5-2B"],
+        models=["ATH-MaaS/Ovis2.5-2B"],
         test_type=(VLMTestType.IMAGE, VLMTestType.MULTI_IMAGE, VLMTestType.VIDEO),
         prompt_formatter=lambda img_prompt: (
             f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n{img_prompt}<|im_end|>\n<|im_start|>assistant\n"  # noqa: E501
