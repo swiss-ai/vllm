@@ -163,6 +163,8 @@ def test_quantile_balancing_compiled_matches_reference(sigmoid_selection: bool) 
         ("histogram", "sigmoid"),
         ("legacy", "legacy"),
         ("legacy_average", "legacy"),
+        ("marin_histogram", "legacy"),
+        ("marin_exact", "legacy"),
     ],
 )
 def test_quantile_balancing_method_resolution(stored, expected: str) -> None:
@@ -1286,3 +1288,492 @@ def test_apertus2_kda_attention_without_gate_lower_bound_uses_softplus_decay(
     )
     assert layer.gate_lower_bound is None
     assert layer.use_safe_gate is False
+
+
+# ---------------------------------------------------------------------------
+# embedding_norm & residual_gate (PreAffine + ResidualGate)
+# ---------------------------------------------------------------------------
+
+
+def _megatron_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    xf = x.float()
+    return (
+        xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
+    ).to(x.dtype)
+
+
+def _megatron_residual_gate(
+    residual: torch.Tensor,
+    hidden: torch.Tensor,
+    gate: torch.Tensor,
+    temperature: float,
+    eps: float,
+) -> torch.Tensor:
+    w = gate.float() / temperature
+    beta = torch.sigmoid(w)
+    alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=eps))
+    return (alpha * residual.float() + beta * hidden.float()).to(residual.dtype)
+
+
+class _NativeRMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _megatron_rmsnorm(x, self.weight, self.eps)
+
+
+class _ScaleBranch(nn.Module):
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(hidden_size))
+
+    def forward(self, *args: torch.Tensor, **kwargs: torch.Tensor) -> torch.Tensor:
+        x = kwargs.get("hidden_states", args[-1] if args else None)
+        assert x is not None
+        return (x.float() * self.scale.float()).to(x.dtype)
+
+
+def test_apertus2_residual_gate_and_version_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_t, bad_eps in [(None, 1e-3), (0.0, 1e-3), (0.3, None), (0.3, 1.0)]:
+        with pytest.raises(ValueError):
+            apertus2.Apertus2ResidualGate(8, temperature=bad_t, eps=bad_eps)
+    for bad_ver in ("0.5", True):
+        with pytest.raises(
+            ValueError, match="Unsupported apertus2_architecture_version"
+        ):
+            _build_arch_model(
+                monkeypatch,
+                hf_overrides={"apertus2_architecture_version": bad_ver},
+                num_layers=1,
+            )
+
+
+def test_apertus2_pre_affine_and_residual_gate_match_megatron() -> None:
+    torch.manual_seed(0)
+    x = torch.randn(6, 8, dtype=torch.bfloat16)
+    h = torch.randn(6, 8, dtype=torch.bfloat16)
+
+    pre_affine = apertus2.Apertus2PreAffine(8).to(torch.bfloat16)
+    pre_affine.weight.data.copy_(
+        torch.tensor([0.01, -1.5, 3.25, 128.0, -0.004, 1.0, 0.5, -16.0])
+    )
+    assert torch.equal(
+        pre_affine(x), (x.float() * pre_affine.weight.float()).to(x.dtype)
+    )
+
+    gate_mod = apertus2.Apertus2ResidualGate(8, temperature=0.3, eps=1e-3)
+    gate_mod.gate.data = gate_mod.gate.data.to(torch.bfloat16)
+    assert list(gate_mod.state_dict()) == ["gate"]
+    assert gate_mod._alpha.dtype == torch.float32
+
+    # Includes a large positive gate (12.0) that hits the min=eps clamp.
+    loaded = torch.tensor(
+        [-5.0, -0.6, 0.0, 0.15, 0.6, 2.0, 4.0, 12.0], dtype=torch.bfloat16
+    )
+    gate_mod.gate.weight_loader(gate_mod.gate, loaded)
+    assert torch.equal(
+        gate_mod(x, h), _megatron_residual_gate(x, h, gate_mod.gate, 0.3, 1e-3)
+    )
+    assert torch.isclose(gate_mod._alpha[-1], torch.tensor(1e-3**0.5), atol=1e-7)
+
+    # Dummy-weight overwrite + refresh_coefficients() updates cached buffers.
+    gate_mod.gate.data.copy_(torch.full((8,), 1.5, dtype=torch.bfloat16))
+    gate_mod.refresh_coefficients()
+    assert torch.equal(
+        gate_mod(x, h), _megatron_residual_gate(x, h, gate_mod.gate, 0.3, 1e-3)
+    )
+
+
+def _build_arch_model(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hf_overrides: dict[str, Any],
+    pp_rank: int = 0,
+    pp_size: int = 1,
+    num_layers: int = 2,
+    hidden_size: int = 8,
+    vocab_size: int = 16,
+) -> apertus2.Apertus2ForCausalLM:
+    is_first, is_last = pp_rank == 0, pp_rank == pp_size - 1
+
+    class FakeEmbed(nn.Module):
+        def __init__(self, n: int, d: int, **kw: Any) -> None:
+            super().__init__()
+            del kw
+            self.weight = nn.Parameter(torch.zeros(n, d))
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            return nn.functional.embedding(ids, self.weight)
+
+    def fake_make_layers(n_layers: int, layer_fn: Any, *, prefix: str):
+        per = n_layers // pp_size
+        start, end = pp_rank * per, (n_layers if is_last else (pp_rank + 1) * per)
+        layers = nn.ModuleList(
+            layer_fn(f"{prefix}.{i}") if start <= i < end else apertus2.PPMissingLayer()
+            for i in range(n_layers)
+        )
+        return start, end, layers
+
+    monkeypatch.setattr(
+        apertus2,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=is_first, is_last_rank=is_last),
+    )
+    monkeypatch.setattr(apertus2, "get_ep_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(apertus2, "VocabParallelEmbedding", FakeEmbed)
+    monkeypatch.setattr(apertus2, "ParallelLMHead", FakeEmbed)
+    monkeypatch.setattr(apertus2, "LogitsProcessor", lambda vocab_size: nn.Module())
+    monkeypatch.setattr(apertus2, "RMSNorm", _NativeRMSNorm)
+    monkeypatch.setattr(
+        apertus2, "Apertus2Attention", lambda *a, **kw: _ScaleBranch(hidden_size)
+    )
+    monkeypatch.setattr(
+        apertus2, "Apertus2MLP", lambda *a, **kw: _ScaleBranch(hidden_size)
+    )
+    monkeypatch.setattr(apertus2, "make_layers", fake_make_layers)
+
+    hf = {
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "intermediate_size": 16,
+        "hidden_act": "sssglu",
+        "rms_norm_eps": 1e-5,
+        "tie_word_embeddings": False,
+        "embedding_multiplier": hidden_size**0.5,
+        "residual_multiplier": 0.5,
+        "sandwich_norm": True,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "n_group": 1,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0},
+        "is_moe_layer": lambda idx: False,
+        **hf_overrides,
+    }
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(**hf), dtype=torch.bfloat16
+        ),
+        cache_config=None,
+        quant_config=None,
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False,
+            eplb_config=SimpleNamespace(num_redundant_experts=0),
+        ),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+    )
+    old_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        return apertus2.Apertus2ForCausalLM(vllm_config=vllm_cfg)
+    finally:
+        torch.set_default_dtype(old_dtype)
+
+
+def _make_arch_weights(
+    *,
+    num_layers: int,
+    hidden_size: int = 8,
+    vocab_size: int = 16,
+    embedding_norm: bool = False,
+    residual_gate: bool = False,
+) -> list[tuple[str, torch.Tensor]]:
+    gen = torch.Generator().manual_seed(42)
+    rand = lambda *s: torch.randn(s, generator=gen, dtype=torch.bfloat16)  # noqa: E731
+    weights = [
+        ("model.embed_tokens.weight", rand(vocab_size, hidden_size)),
+        ("model.norm.weight", rand(hidden_size).abs() + 0.5),
+        ("lm_head.weight", rand(vocab_size, hidden_size)),
+    ]
+    if embedding_norm:
+        weights.append(("model.embed_norm.weight", rand(hidden_size)))
+    if residual_gate:
+        weights.append(("model.norm_pre_affine.weight", rand(hidden_size).abs() + 0.2))
+    for i in range(num_layers):
+        p = f"model.layers.{i}"
+        weights.extend(
+            [
+                (f"{p}.self_attn.scale", rand(hidden_size)),
+                (f"{p}.mlp.scale", rand(hidden_size)),
+                (f"{p}.attention_layernorm.weight", rand(hidden_size).abs() + 0.5),
+                (f"{p}.feedforward_layernorm.weight", rand(hidden_size).abs() + 0.5),
+                (
+                    f"{p}.post_attention_layernorm.weight",
+                    torch.where(rand(hidden_size) < 0, -1.0, 1.0).to(torch.bfloat16),
+                ),
+                (
+                    f"{p}.post_feedforward_layernorm.weight",
+                    torch.where(rand(hidden_size) < 0, -1.0, 1.0).to(torch.bfloat16),
+                ),
+            ]
+        )
+        if residual_gate:
+            weights.extend(
+                [
+                    (f"{p}.attention_pre_affine.weight", rand(hidden_size).abs() + 0.2),
+                    (
+                        f"{p}.feedforward_pre_affine.weight",
+                        rand(hidden_size).abs() + 0.2,
+                    ),
+                    (f"{p}.post_attention_residual_gate.gate", rand(hidden_size)),
+                    (f"{p}.post_feedforward_residual_gate.gate", rand(hidden_size)),
+                ]
+            )
+    return weights
+
+
+def test_apertus2_decoder_layer_v04_matches_megatron(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full v0.4 layer math, frozen +/-1 post-norms, and unused residual_mult."""
+    v04_cfg = dict(
+        apertus2_architecture_version="0.4",
+        residual_gate=True,
+        residual_gate_temperature=0.3,
+        residual_gate_eps=1e-3,
+        residual_multiplier=0.25,
+    )
+    m1 = _build_arch_model(monkeypatch, hf_overrides=v04_cfg, num_layers=1)
+    m2 = _build_arch_model(
+        monkeypatch, hf_overrides={**v04_cfg, "residual_multiplier": 9.0}, num_layers=1
+    )
+    weights = _make_arch_weights(num_layers=1, residual_gate=True)
+    m1.load_weights(weights)
+    m2.load_weights(weights)
+
+    layer = m1.model.layers[0]
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    pos = torch.arange(4)
+    actual = layer(pos, x)
+
+    # Megatron TransformerLayer step-by-step reference.
+    eps = 1e-5
+    attn_in = _megatron_rmsnorm(
+        (x.float() * layer.attention_pre_affine.weight.float()).to(x.dtype),
+        layer.attention_layernorm.weight,
+        eps,
+    )
+    attn_out = _megatron_rmsnorm(
+        layer.self_attn(pos, attn_in), layer.post_attention_layernorm.weight, eps
+    )
+    mid = _megatron_residual_gate(
+        x, attn_out, layer.post_attention_residual_gate.gate, 0.3, 1e-3
+    )
+    mlp_in = _megatron_rmsnorm(
+        (mid.float() * layer.feedforward_pre_affine.weight.float()).to(mid.dtype),
+        layer.feedforward_layernorm.weight,
+        eps,
+    )
+    mlp_out = _megatron_rmsnorm(
+        layer.mlp(mlp_in), layer.post_feedforward_layernorm.weight, eps
+    )
+    expected = _megatron_residual_gate(
+        mid, mlp_out, layer.post_feedforward_residual_gate.gate, 0.3, 1e-3
+    )
+
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual, m2.model.layers[0](pos, x))
+    layer.post_attention_layernorm.weight.data.neg_()
+    assert not torch.equal(layer(pos, x), expected)
+
+    with pytest.raises(ValueError, match="sandwich_norm"):
+        _build_arch_model(
+            monkeypatch,
+            hf_overrides={**v04_cfg, "sandwich_norm": False},
+            num_layers=1,
+        )
+
+
+def test_apertus2_embedding_norm_matches_megatron_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify embed_norm runs right after embedding_multiplier."""
+    eps, mult = 1e-2, 8**0.5
+    model = _build_arch_model(
+        monkeypatch,
+        hf_overrides={
+            "apertus2_architecture_version": "0.3",
+            "embedding_norm": True,
+            "rms_norm_eps": eps,
+            "embedding_multiplier": mult,
+        },
+        num_layers=1,
+    )
+    model.model.end_layer = 0
+    model.model.norm = nn.Identity()
+
+    embed_w = torch.randn(16, 8, dtype=torch.bfloat16) * 0.05
+    norm_w = torch.tensor([1.2, -0.8, 0.5, -1.5, 2.0, -0.3, 0.9, -1.1]).to(
+        torch.bfloat16
+    )
+    model.load_weights(
+        [("model.embed_tokens.weight", embed_w), ("model.embed_norm.weight", norm_w)]
+    )
+
+    ids = torch.tensor([1, 4, 7])
+    actual = model(input_ids=ids, positions=torch.arange(3))
+    raw = nn.functional.embedding(ids, embed_w)
+    assert torch.equal(actual, _megatron_rmsnorm(raw * mult, norm_w, eps))
+    assert not torch.allclose(actual, _megatron_rmsnorm(raw, norm_w, eps) * mult)
+
+
+@pytest.mark.parametrize(
+    ("embedding_norm", "residual_gate"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_apertus2_weight_loading_feature_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding_norm: bool,
+    residual_gate: bool,
+) -> None:
+    hf_overrides: dict[str, Any] = {
+        "embedding_norm": embedding_norm,
+        "residual_gate": residual_gate,
+    }
+    if residual_gate:
+        hf_overrides.update(
+            residual_gate_temperature=0.3,
+            residual_gate_eps=1e-3,
+            residual_multiplier=1.0,
+        )
+    model = _build_arch_model(monkeypatch, hf_overrides=hf_overrides, num_layers=2)
+    weights = _make_arch_weights(
+        num_layers=2, embedding_norm=embedding_norm, residual_gate=residual_gate
+    )
+    loaded = model.load_weights(weights)
+
+    assert loaded == {name for name, _ in weights}
+    assert hasattr(model.model, "embed_norm") is embedding_norm
+    assert hasattr(model.model, "norm_pre_affine") is residual_gate
+
+    if residual_gate:
+        gate_mod = model.model.layers[0].post_attention_residual_gate
+        new_gate = torch.full((8,), 1.25, dtype=torch.bfloat16)
+        gate_mod.gate.data.copy_(new_gate)
+        model.process_weights_after_loading()
+        exp_a, exp_b = gate_mod.compute_coefficients(new_gate)
+        assert torch.equal(gate_mod._alpha, exp_a)
+        assert torch.equal(gate_mod._beta, exp_b)
+    else:
+        unexpected = (
+            "model.norm_pre_affine.weight"
+            if embedding_norm
+            else "model.embed_norm.weight"
+        )
+        with pytest.raises(ValueError):
+            model.load_weights([(unexpected, torch.ones(8, dtype=torch.bfloat16))])
+
+
+@pytest.mark.parametrize(
+    ("embedding_norm", "residual_gate"),
+    [(True, False), (True, True), (False, True)],
+)
+def test_apertus2_pp_ranks_loading_and_forward_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    embedding_norm: bool,
+    residual_gate: bool,
+) -> None:
+    hf_overrides: dict[str, Any] = {
+        "embedding_norm": embedding_norm,
+        "residual_gate": residual_gate,
+    }
+    if residual_gate:
+        hf_overrides.update(
+            residual_gate_temperature=0.3,
+            residual_gate_eps=1e-3,
+            residual_multiplier=1.0,
+        )
+    weights = _make_arch_weights(
+        num_layers=3, embedding_norm=embedding_norm, residual_gate=residual_gate
+    )
+
+    ref = _build_arch_model(monkeypatch, hf_overrides=hf_overrides, num_layers=3)
+    ref.load_weights(weights)
+
+    stages = []
+    for rank in range(3):
+        stage = _build_arch_model(
+            monkeypatch,
+            hf_overrides=hf_overrides,
+            pp_rank=rank,
+            pp_size=3,
+            num_layers=3,
+        )
+        loaded = stage.load_weights(weights)
+        stage.process_weights_after_loading()
+
+        if embedding_norm:
+            assert ("model.embed_norm.weight" in loaded) is (rank == 0)
+            assert isinstance(stage.model.embed_norm, apertus2.PPMissingLayer) is (
+                rank != 0
+            )
+        if residual_gate:
+            assert ("model.norm_pre_affine.weight" in loaded) is (rank == 2)
+            assert isinstance(stage.model.norm_pre_affine, apertus2.PPMissingLayer) is (
+                rank != 2
+            )
+            assert f"model.layers.{rank}.post_attention_residual_gate.gate" in loaded
+        stages.append(stage)
+
+    ids, pos = torch.tensor([0, 3, 7, 12]), torch.arange(4)
+    monkeypatch.setattr(
+        apertus2,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    ref_out = ref(input_ids=ids, positions=pos)
+
+    inter = None
+    for rank, stage in enumerate(stages):
+        monkeypatch.setattr(
+            apertus2,
+            "get_pp_group",
+            lambda r=rank: SimpleNamespace(is_first_rank=r == 0, is_last_rank=r == 2),
+        )
+        out = stage(
+            input_ids=ids if rank == 0 else None,
+            positions=pos,
+            intermediate_tensors=inter,
+        )
+        if rank < 2:
+            assert isinstance(out, apertus2.IntermediateTensors)
+            inter = out
+        else:
+            pp_out = out
+
+    assert torch.equal(pp_out, ref_out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_apertus2_pre_affine_and_residual_gate_torch_compile_fullgraph() -> None:
+    torch._dynamo.reset()
+    pre_affine = apertus2.Apertus2PreAffine(16).to(device="cuda", dtype=torch.bfloat16)
+    pre_affine.weight.copy_(torch.randn(16, device="cuda", dtype=torch.bfloat16))
+    gate = apertus2.Apertus2ResidualGate(16, temperature=0.3, eps=1e-3).to("cuda")
+    gate.gate.data = gate.gate.data.to(torch.bfloat16)
+    gate.gate.weight_loader(
+        gate.gate, torch.randn(16, device="cuda", dtype=torch.bfloat16) * 2.0
+    )
+
+    x = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16)
+    branch = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        torch.compile(pre_affine, fullgraph=True)(x), pre_affine(x), atol=0.0, rtol=0.0
+    )
+    torch.testing.assert_close(
+        torch.compile(gate, fullgraph=True)(x, branch),
+        gate(x, branch),
+        atol=0.0,
+        rtol=0.0,
+    )

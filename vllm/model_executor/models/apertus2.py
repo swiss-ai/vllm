@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable, Iterable
 from itertools import islice
 from types import SimpleNamespace
@@ -50,6 +51,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import maybe_disable_graph_partition, set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -89,6 +91,8 @@ _QB_METHOD_ALIASES = {
     "average": "sigmoid",
     "histogram": "sigmoid",
     "legacy_average": "legacy",
+    "marin_histogram": "legacy",
+    "marin_exact": "legacy",
 }
 
 
@@ -99,8 +103,9 @@ def resolve_quantile_balancing_method(config: PretrainedConfig) -> str:
     if method not in ("sigmoid", "legacy"):
         raise ValueError(
             "moe_router_quantile_balancing_method must be 'sigmoid' or "
-            "'legacy' (Megatron spellings 'average', 'histogram', and "
-            f"'legacy_average' are also accepted); got {raw!r}."
+            "'legacy' (Megatron spellings 'average', 'histogram', "
+            "'legacy_average', 'marin_histogram', and 'marin_exact' are also "
+            f"accepted); got {raw!r}."
         )
     return method
 
@@ -173,6 +178,86 @@ def merge_branch_with_residual(
     if post_norm is not None:
         branch_output = post_norm(branch_output)
     return residual_stream + residual_multiplier * branch_output
+
+
+class Apertus2PreAffine(nn.Module):
+    """Per-channel scale applied to the residual stream before a norm reads it."""
+
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x.float() * self.weight.float()).to(x.dtype)
+
+
+class Apertus2ResidualGate(nn.Module):
+    """Per-channel gated residual merge with precomputed FP32 (alpha, beta)."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        temperature: float,
+        eps: float,
+    ) -> None:
+        super().__init__()
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(float(temperature))
+            or float(temperature) <= 0.0
+        ):
+            raise ValueError(
+                f"residual_gate_temperature must be > 0; got {temperature!r}."
+            )
+        if (
+            isinstance(eps, bool)
+            or not isinstance(eps, (int, float))
+            or not math.isfinite(float(eps))
+            or not (0.0 < float(eps) < 1.0)
+        ):
+            raise ValueError(f"residual_gate_eps must be in (0, 1); got {eps!r}.")
+        self.temperature = float(temperature)
+        self.eps = float(eps)
+        self.gate = nn.Parameter(torch.zeros(hidden_size))
+        set_weight_attrs(self.gate, {"weight_loader": self._load_gate})
+
+        alpha, beta = self.compute_coefficients(self.gate)
+        self.register_buffer("_alpha", alpha, persistent=False)
+        self.register_buffer("_beta", beta, persistent=False)
+
+    def compute_coefficients(
+        self, gate: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w = gate.float() / self.temperature
+        beta = torch.sigmoid(w)
+        alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=self.eps))
+        return alpha, beta
+
+    @torch.no_grad()
+    def refresh_coefficients(self) -> None:
+        alpha, beta = self.compute_coefficients(self.gate)
+        if (
+            self._alpha.device != alpha.device
+            or self._alpha.dtype != alpha.dtype
+            or self._alpha.shape != alpha.shape
+        ):
+            self.register_buffer("_alpha", alpha, persistent=False)
+            self.register_buffer("_beta", beta, persistent=False)
+        else:
+            self._alpha.copy_(alpha)
+            self._beta.copy_(beta)
+
+    def _load_gate(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        default_weight_loader(param, loaded_weight)
+        self.refresh_coefficients()
+
+    def forward(
+        self, residual: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        return (self._alpha * residual.float() + self._beta * hidden_states.float()).to(
+            residual.dtype
+        )
 
 
 class Apertus2MLP(nn.Module):
@@ -761,6 +846,7 @@ class Apertus2DecoderLayer(nn.Module):
         layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
         self.residual_multiplier = config.residual_multiplier
+        self.residual_gate = bool(getattr(config, "residual_gate", False))
         max_position_embeddings = getattr(config, "max_position_embeddings", 8192)
 
         # The module is ``self_attn`` for both kinds: hfconverter stores KDA
@@ -819,6 +905,19 @@ class Apertus2DecoderLayer(nn.Module):
             self.post_feedforward_layernorm = RMSNorm(
                 config.hidden_size, eps=config.rms_norm_eps
             )
+        if self.residual_gate:
+            if not config.sandwich_norm:
+                raise ValueError("residual_gate=True requires sandwich_norm=True.")
+            temperature = getattr(config, "residual_gate_temperature", None)
+            eps = getattr(config, "residual_gate_eps", None)
+            self.attention_pre_affine = Apertus2PreAffine(config.hidden_size)
+            self.feedforward_pre_affine = Apertus2PreAffine(config.hidden_size)
+            self.post_attention_residual_gate = Apertus2ResidualGate(
+                config.hidden_size, temperature=temperature, eps=eps
+            )
+            self.post_feedforward_residual_gate = Apertus2ResidualGate(
+                config.hidden_size, temperature=temperature, eps=eps
+            )
 
     def forward(
         self,
@@ -826,21 +925,42 @@ class Apertus2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         residual_stream = hidden_states
-        attention_input = self.attention_layernorm(hidden_states)
+        attention_norm_input = (
+            self.attention_pre_affine(hidden_states)
+            if self.residual_gate
+            else hidden_states
+        )
+        attention_input = self.attention_layernorm(attention_norm_input)
         attention_output = self.self_attn(
             positions=positions,
             hidden_states=attention_input,
         )
-        hidden_states = merge_branch_with_residual(
-            residual_stream=residual_stream,
-            branch_output=attention_output,
-            residual_multiplier=self.residual_multiplier,
-            post_norm=getattr(self, "post_attention_layernorm", None),
-        )
+        if self.residual_gate:
+            attention_output = self.post_attention_layernorm(attention_output)
+            hidden_states = self.post_attention_residual_gate(
+                residual_stream, attention_output
+            )
+        else:
+            hidden_states = merge_branch_with_residual(
+                residual_stream=residual_stream,
+                branch_output=attention_output,
+                residual_multiplier=self.residual_multiplier,
+                post_norm=getattr(self, "post_attention_layernorm", None),
+            )
 
         residual_stream = hidden_states
-        feedforward_input = self.feedforward_layernorm(hidden_states)
+        feedforward_norm_input = (
+            self.feedforward_pre_affine(hidden_states)
+            if self.residual_gate
+            else hidden_states
+        )
+        feedforward_input = self.feedforward_layernorm(feedforward_norm_input)
         feedforward_output = self.mlp(feedforward_input)
+        if self.residual_gate:
+            feedforward_output = self.post_feedforward_layernorm(feedforward_output)
+            return self.post_feedforward_residual_gate(
+                residual_stream, feedforward_output
+            )
         return merge_branch_with_residual(
             residual_stream=residual_stream,
             branch_output=feedforward_output,
@@ -869,10 +989,26 @@ class Apertus2Model(nn.Module):
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("Apertus2 requires BF16 model dtype.")
 
+        version = getattr(config, "apertus2_architecture_version", None)
+        if isinstance(version, bool) or version not in (
+            None,
+            1,
+            2,
+            "0.1",
+            "0.2",
+            "0.3",
+            "0.4",
+        ):
+            raise ValueError(f"Unsupported apertus2_architecture_version={version!r}.")
+
         self.config = config
         self.quant_config = quant_config
         self.vocab_size = config.vocab_size
         self.embedding_multiplier = config.embedding_multiplier
+        self.embedding_norm = bool(getattr(config, "embedding_norm", False))
+        self.residual_gate = bool(getattr(config, "residual_gate", False))
+        if self.residual_gate and not getattr(config, "sandwich_norm", False):
+            raise ValueError("residual_gate=True requires sandwich_norm=True.")
 
         if get_pp_group().is_first_rank or (
             config.tie_word_embeddings and get_pp_group().is_last_rank
@@ -884,6 +1020,12 @@ class Apertus2Model(nn.Module):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+
+        if self.embedding_norm:
+            if get_pp_group().is_first_rank:
+                self.embed_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            else:
+                self.embed_norm = PPMissingLayer()
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -898,6 +1040,12 @@ class Apertus2Model(nn.Module):
             prefix=f"{prefix}.layers",
         )
 
+        if self.residual_gate:
+            if get_pp_group().is_last_rank:
+                self.norm_pre_affine = Apertus2PreAffine(config.hidden_size)
+            else:
+                self.norm_pre_affine = PPMissingLayer()
+
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -906,6 +1054,11 @@ class Apertus2Model(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size
         )
+
+    def process_weights_after_loading(self) -> None:
+        for module in self.modules():
+            if isinstance(module, Apertus2ResidualGate):
+                module.refresh_coefficients()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -923,6 +1076,8 @@ class Apertus2Model(nn.Module):
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             hidden_states = hidden_states * self.embedding_multiplier
+            if self.embedding_norm:
+                hidden_states = self.embed_norm(hidden_states)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -933,6 +1088,8 @@ class Apertus2Model(nn.Module):
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
 
+        if self.residual_gate:
+            hidden_states = self.norm_pre_affine(hidden_states)
         return self.norm(hidden_states)
 
 
@@ -1079,6 +1236,9 @@ class Apertus2ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def process_weights_after_loading(self) -> None:
+        self.model.process_weights_after_loading()
 
     def load_weights(
         self,
